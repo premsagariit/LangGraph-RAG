@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.env
+markdown_docs/
+qdrant_db/
+eval/ragas_evaluation_results.csv
+eval/ragas_evaluation_summary.csv
+.streamlit/
