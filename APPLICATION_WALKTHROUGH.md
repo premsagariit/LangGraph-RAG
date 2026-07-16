@@ -64,7 +64,7 @@ Grouped settings and why they exist:
 - **LLM** (`GROQ_API_KEY`, `LLM_MODEL`, `LLM_TEMPERATURE=0`) — Groq is the inference provider (see §3). Temperature 0 means deterministic, "just retrieve facts" behavior rather than creative variation — appropriate for a fact-grounded assistant.
 - **`JUDGE_MODEL`** — a *separate, smaller* Groq model used only during RAGAS evaluation, so the model being tested doesn't grade its own homework (self-evaluation bias).
 - **Retrieval** (`RETRIEVAL_SCORE_THRESHOLD=0.4`, `DEFAULT_RETRIEVAL_K=7`, `CHUNK_SEPARATOR`) — the minimum similarity score to accept a chunk, how many chunks to fetch per search, and the string used to join multiple chunks into one tool-output string (and later split them back apart for citation tracking).
-- **Agent limits** (`MAX_TOOL_CALLS=8`, `MAX_ITERATIONS=10`, `GRAPH_RECURSION_LIMIT=50`, `MAIN_HISTORY_MESSAGES_TO_KEEP=4`) — these are the safety valves that stop an agentic loop from running forever (see §5, `edges.py`).
+- **Agent limits** (`MAX_TOOL_CALLS=8`, `MAX_ITERATIONS=10`, `GRAPH_RECURSION_LIMIT=50`, `MAIN_HISTORY_MESSAGES_TO_KEEP=4`) — these are the safety valves that stop an agentic loop from running forever (enforced inside the `orchestrator` node, see §5, `nodes.py`).
 - **Execution logging** (`EXECUTION_LOGGING_ENABLED`, etc.) — a debug switch, see `core/execution_logger.py`.
 - **Chunking** (`CHUNK_SIZE=800`, `CHUNK_OVERLAP=100`, `HEADERS_TO_SPLIT_ON`) — controls the hierarchical chunker (§3).
 
@@ -254,17 +254,13 @@ Below is the state machine's node-by-node behavior. Each function signature is `
 - On *subsequent* calls (after tool results have come back via `track_retrieval`): re-invokes the tool-bound LLM over the accumulated `agent_messages` scratchpad (system prompt + reminder of already-executed searches + full tool-call/tool-result history), letting the model decide: call the tool again with a refined query, or produce a final text answer.
 - `llm_with_tools = llm.bind_tools(tools_list)` (done once in `graph.py`) is what gives the LLM the *option* to emit a structured tool call instead of/alongside text — this is **agentic tool-calling**: the LLM's output can be `response.tool_calls`, a list of `{name, args, id}` dicts describing which function it wants invoked and with what arguments, which LangGraph's `ToolNode` (see below) then actually executes.
 - Also injects a `HumanMessage` reminding the model which search queries were *already* run this turn (from `state["retrieval_keys"]`), backing the "do not repeat a search" instruction in the orchestrator prompt with ground truth instead of just hoping the model remembers.
-- Tracks `tool_call_count` and `iteration_count` — these feed the loop-limiting logic in `edges.py`.
+- Tracks `tool_call_count` and `iteration_count` — and enforces the research budget itself: on any call after the first, if `iteration_count >= MAX_ITERATIONS` or `tool_call_count > MAX_TOOL_CALLS`, it invokes the **plain LLM (no tools bound)** with a "provide the final answer now from the evidence above" instruction. Because no tools are bound, that response *cannot* contain tool calls — it is structurally guaranteed to be a final answer, so the loop always terminates with something useful for the user even when the budget runs out mid-research.
 - If the response has no tool calls, it's treated as a final answer: appended to the *visible* `messages` list (this is what actually reaches the Streamlit UI).
 
 **5. `track_retrieval(state)`** — runs right after the tools actually execute.
 - Scans the most recent batch of tool calls in `agent_messages` and extracts the `query` argument of each `search_chunks` call, merging them (deduplicated, order-preserving via `dict.fromkeys`) into `retrieval_keys`.
 - Extracts the text of every tool result (`ToolMessage`) via `_retrieval_contexts`, splitting on `config.CHUNK_SEPARATOR` to get back individual chunk texts, filtering out sentinel failure strings (`NO_RELEVANT_CHUNKS`, `RETRIEVAL_ERROR:`), and deduplicating into `retrieved_contexts`.
 - This node exists as a distinct step (rather than folding its logic into `orchestrator`) so the bookkeeping is unconditionally correct regardless of *how many* tool calls just ran, and so `retrieved_contexts` — which is later used both for the eventual `Sources:` context and, crucially, as the `contexts` fed into RAGAS evaluation (§7) — is populated in exactly one place.
-
-**6. `fallback_response(state, llm)`** — the safety-net final-answer generator.
-- Only reached when the orchestrator loop hits `MAX_ITERATIONS`/`MAX_TOOL_CALLS` *and* still wanted to call another tool (see `route_after_orchestrator_call` below).
-- Gathers all unique tool outputs seen this turn, and does one final `llm.invoke(...)` (no tools bound this time — this call *cannot* loop further) with a prompt (`get_fallback_response_prompt`) explicitly instructing "answer with what you have, mention gaps, don't describe the retrieval process." This guarantees the user always gets *some* answer, even a partial one, rather than the graph erroring out or looping forever.
 
 ### `edges.py` — the routing logic (where "agentic" branching actually lives)
 
@@ -274,19 +270,16 @@ def route_after_rewrite(state):
 
 def route_after_orchestrator_call(state):
     tool_calls = ... # from the last agent_messages entry
-    if not tool_calls:
-        return "__end__"
-    if iteration >= MAX_ITERATIONS or tool_count > MAX_TOOL_CALLS:
-        return "fallback_response"
-    return "tools"
+    return "tools" if tool_calls else "__end__"
 ```
 
 These are plain, cheap, deterministic Python functions — **no LLM call happens inside a router**. This is an important LangGraph idiom: routing decisions should be computed from state that's *already been produced* by an LLM-calling node, not re-ask the LLM "what should happen next" as a separate step. It keeps control flow fast, debuggable, and free of extra API cost/latency.
 
 `route_after_orchestrator_call` is the loop's actual exit-condition logic:
-- No tool calls in the latest LLM response → the model decided it's done → go straight to `__end__` (LangGraph's built-in terminal sentinel).
-- Tool calls present, but the turn has already used up its iteration/tool-call budget → don't execute more tools, force a synthesis (`fallback_response`) from whatever's been gathered so far.
-- Otherwise → `tools`, i.e., actually execute the requested tool call(s).
+- No tool calls in the latest LLM response → the model decided it's done (or the orchestrator's budget guard forced a tool-free final answer, see above) → go straight to `__end__` (LangGraph's built-in terminal sentinel).
+- Tool calls present → `tools`, i.e., actually execute the requested tool call(s).
+
+Note the router never has to check the iteration/tool-call budget itself: the `orchestrator` node enforces it *before* invoking the LLM, and a budget-exhausted invocation uses the tool-free LLM, so a response with tool calls can only ever exist while the budget still allows executing them.
 
 ### `tools.py` — the one tool: `search_chunks`
 
@@ -315,11 +308,11 @@ A small Pydantic model with exactly three fields (`is_clear`, `questions`, `clar
 
 ### `prompts.py` — prompt engineering choices worth noting
 
-Four prompt-builder functions, each returning a plain string used as a `SystemMessage`. A few deliberate choices:
+Three prompt-builder functions, each returning a plain string used as a `SystemMessage`. A few deliberate choices:
 - Every prompt uses **structured Markdown headers** (`## Role`, `## Instructions`, `## Output`) — this isn't cosmetic; LLMs follow structured, itemized instructions more reliably than a wall of prose, and it makes prompts easy to diff/edit as the system evolves.
 - The **rewrite-query prompt** has an explicit "Clarification Boundary" section carving out exactly when to mark a query unclear (only unresolved pronoun-style references like "it"/"that", never just "topic wasn't mentioned before") — this is a direct response to the common agentic-RAG failure of being *overly* cautious and asking for clarification on things that are actually answerable standalone (e.g. a new acronym).
 - The **orchestrator prompt**'s output section is extremely prescriptive about the `Sources:` format (exact bullet format, no inline citations, strip parenthetical descriptions) — because this free-text output is *directly* parsed by nothing else in code (there's no separate citation-extraction step, per the README), so correctness of citations depends entirely on the model reliably following this exact formatting instruction.
-- The **fallback prompt** explicitly forbids "describing the retrieval process, limits, or internal reasoning" — ensuring that even when the safety-valve kicks in, the user sees a normal-looking answer, not a confusing "I hit my iteration limit" message.
+- The **budget-exhausted finalize instruction** (a `HumanMessage` built inline in the orchestrator, not a separate prompt builder) explicitly forbids "describing the retrieval process, limits, or internal reasoning" — ensuring that even when the safety valve kicks in, the user sees a normal-looking answer, not a confusing "I hit my iteration limit" message.
 
 ### `graph.py` — wiring it all together
 
@@ -331,15 +324,14 @@ def create_agent_graph(llm, tools_list):
 
     builder = StateGraph(State)
     builder.add_node("summarize_history", logged_node(..., partial(summarize_history, llm=llm)))
-    ... # 6 more add_node calls
+    ... # 5 more add_node calls
     builder.add_edge(START, "summarize_history")
     builder.add_edge("summarize_history", "rewrite_query")
     builder.add_conditional_edges("rewrite_query", route_after_rewrite, {...})
     builder.add_edge("request_clarification", "rewrite_query")
-    builder.add_conditional_edges("orchestrator", route_after_orchestrator_call, {...})
+    builder.add_conditional_edges("orchestrator", route_after_orchestrator_call, {"tools": "tools", "__end__": END})
     builder.add_edge("tools", "track_retrieval")
     builder.add_edge("track_retrieval", "orchestrator")
-    builder.add_edge("fallback_response", END)
 
     return builder.compile(checkpointer=checkpointer, interrupt_before=["request_clarification"])
 ```
@@ -356,16 +348,232 @@ flowchart TD
     SH --> RW[rewrite_query]
     RW -->|questionIsClear=False| RC[request_clarification<br/>⏸ interrupt_before]
     RC -.resume with user answer.-> RW
-    RW -->|questionIsClear=True| ORCH[orchestrator]
+    RW -->|questionIsClear=True| ORCH[orchestrator<br/>enforces research budget:<br/>over budget → tool-free final answer]
     ORCH -->|no tool_calls| END((END))
-    ORCH -->|tool_calls, under budget| TOOLS[tools<br/>ToolNode: search_chunks]
-    ORCH -->|tool_calls, over budget| FB[fallback_response]
+    ORCH -->|tool_calls| TOOLS[tools<br/>ToolNode: search_chunks]
     TOOLS --> TR[track_retrieval]
     TR --> ORCH
-    FB --> END
 ```
 
-**Why this shape specifically?** The loop `orchestrator → tools → track_retrieval → orchestrator` is the "ReAct"-style agent pattern (Reason, Act, Observe, repeat) — the model reasons about what's missing, acts by calling a tool, observes the result, and loops. The two guard rails around it (`route_after_rewrite`'s clarification detour, and `route_after_orchestrator_call`'s budget-based fallback) are what keep this pattern safe and bounded in a real product rather than a research demo — an unclear question doesn't waste retrieval calls on a bad query, and a stuck loop can't run indefinitely (bounded further by `GRAPH_RECURSION_LIMIT=50` as an absolute last-resort circuit breaker LangGraph itself enforces).
+**Why this shape specifically?** The loop `orchestrator → tools → track_retrieval → orchestrator` is the "ReAct"-style agent pattern (Reason, Act, Observe, repeat) — the model reasons about what's missing, acts by calling a tool, observes the result, and loops. The two guard rails around it (`route_after_rewrite`'s clarification detour, and the orchestrator's own budget guard, which forces a tool-free final synthesis once `MAX_ITERATIONS`/`MAX_TOOL_CALLS` is exhausted) are what keep this pattern safe and bounded in a real product rather than a research demo — an unclear question doesn't waste retrieval calls on a bad query, and a stuck loop can't run indefinitely (bounded further by `GRAPH_RECURSION_LIMIT=50` as an absolute last-resort circuit breaker LangGraph itself enforces).
+
+### The StateGraph, drawn out — diagrams to redraw and narrate
+
+Every diagram below maps 1:1 to the code in `rag_agent/graph.py`, `nodes.py`, and `edges.py` — nothing is simplified away unless labeled as the "whiteboard version." Use them top-to-bottom when explaining the agent to someone new.
+
+#### The 30-second whiteboard version
+
+Draw this first when explaining to anyone. Six boxes, one loop, one pause.
+
+```
+                 ┌─────────────────┐
+      START ───▶ │ summarize_history│   "compress old chat into a summary"
+                 └────────┬────────┘
+                          ▼
+                 ┌─────────────────┐
+          ┌────▶ │  rewrite_query   │   "clean up the question (LLM, structured output)"
+          │      └────────┬────────┘
+          │          clear?│
+          │     ┌─── no ──┴── yes ───┐
+          │     ▼                    ▼
+          │  ┌──────────────┐   ┌──────────────────────┐
+          └──│ request_     │   │     orchestrator      │◀──────┐   "the brain: answer or search?"
+   (user     │ clarification│   │ (over budget → forces │       │
+   answers)  │ ⏸ PAUSES    │   │  tool-free final ans.)│       │
+             └──────────────┘   └──────┬───────────────┘       │
+                                       │                       │
+                                ┌──────┴───────┐               │
+                                ▼              ▼               │
+                            no tool          tool              │
+                            calls            calls             │
+                                │              │               │
+                                ▼              ▼               │
+                              END          ┌───────┐           │
+                                           │ tools │           │  "run search_chunks on Qdrant"
+                                           └───┬───┘           │
+                                               ▼               │
+                                        ┌───────────┐          │
+                                        │  track_   │──────────┘  "record queries + chunks"
+                                        │ retrieval │
+                                        └───────────┘
+```
+
+Talking points while drawing it:
+1. **Every turn enters at the top** — memory compression first, then query cleanup.
+2. **One decision on the left**: unclear question → the graph *pauses* and asks the user (human-in-the-loop).
+3. **One loop on the right**: orchestrator ↔ tools is the ReAct loop — the LLM searches as many times as it wants, within a budget. When the budget runs out, the orchestrator itself invokes the LLM *without tools bound*, so the response is forced to be a final answer.
+4. **Two exits**: a normal or budget-forced answer (END), or a pause for clarification.
+
+#### The faithful full graph (matches `graph.py` exactly)
+
+```mermaid
+flowchart TD
+    START2((START)) --> SH2["summarize_history<br/><i>nodes.py · uses llm</i><br/>reset per-turn counters,<br/>fold old msgs into summary"]
+    SH2 --> RW2["rewrite_query<br/><i>nodes.py · uses llm + QueryAnalysis schema</i><br/>resolve pronouns, produce<br/>self-contained question"]
+
+    RW2 -- "route_after_rewrite<br/>questionIsClear == False" --> RC2["request_clarification<br/><i>no-op node · return {}</i><br/>⏸ interrupt_before fires HERE"]
+    RC2 -- "resume: user's answer injected<br/>via update_state()" --> RW2
+    RW2 -- "route_after_rewrite<br/>questionIsClear == True" --> ORCH2["orchestrator<br/><i>nodes.py · uses llm_with_tools</i><br/>1st call: forced 'MUST search' msg<br/>later calls: refine or answer<br/>⚠ if iteration ≥ MAX_ITERATIONS(10)<br/>or tool_count > MAX_TOOL_CALLS(8):<br/>invokes plain llm (NO tools bound)<br/>→ forced tool-free final answer"]
+
+    ORCH2 -- "route_after_orchestrator_call<br/>no tool_calls → final answer" --> E2((END))
+    ORCH2 -- "tool_calls present" --> TOOLS2["tools<br/><i>ToolNode(messages_key='agent_messages')</i><br/>executes search_chunks<br/>→ Qdrant hybrid search"]
+
+    TOOLS2 --> TR2["track_retrieval<br/><i>nodes.py · no LLM</i><br/>record queries → retrieval_keys<br/>record chunks → retrieved_contexts"]
+    TR2 --> ORCH2
+
+    style RC2 fill:#fff3cd,stroke:#b8860b,color:#000
+    style ORCH2 fill:#d1e7ff,stroke:#0d6efd,color:#000
+    style TOOLS2 fill:#d1e7ff,stroke:#0d6efd,color:#000
+    style TR2 fill:#d1e7ff,stroke:#0d6efd,color:#000
+```
+
+Blue = the ReAct loop. Yellow = the human-in-the-loop pause point. The safety valve lives *inside* the orchestrator: over budget, it swaps the tool-bound LLM for the plain one, guaranteeing the next route is END.
+
+#### The nodes — what to say about each box
+
+| # | Node | LLM call? | Reads from state | Writes to state | One-line explanation |
+|---|------|-----------|------------------|-----------------|----------------------|
+| 1 | `summarize_history` | Yes (`llm`) | `messages`, `conversation_summary` | `conversation_summary`, `RemoveMessage`s into `messages`, resets `tool_call_count=0`, `iteration_count=0`, `retrieval_keys=[]`, `retrieved_contexts=[]` | Rolling memory: keeps last 3 messages verbatim, compresses the rest into a summary string |
+| 2 | `rewrite_query` | Yes (`llm.with_structured_output(QueryAnalysis)`) | `messages`, `conversation_summary`, `pendingQuery`, `pendingClarifications` | `questionIsClear`, `question`, `pendingQuery`, `pendingClarifications`, wipes `agent_messages` | Turns the raw user message into one clean, self-contained retrieval question — or flags it unclear |
+| 3 | `request_clarification` | No | — | `{}` (nothing) | Pure placeholder; exists only so `interrupt_before` has a named node to pause at |
+| 4 | `orchestrator` | Yes (`llm_with_tools`; plain `llm` when budget exhausted) | `question`, `agent_messages`, `retrieval_keys`, counters | appends to `agent_messages`; increments `tool_call_count`, `iteration_count`; on final answer appends `AIMessage` to `messages` | The brain: decides "search again with a better query" vs. "I have enough evidence, answer now"; over budget, invokes the tool-free LLM so a final answer is forced |
+| 5 | `tools` (`ToolNode`) | No (executes Python) | last `agent_messages` entry's `tool_calls` | appends `ToolMessage`(s) to `agent_messages` | Actually runs `search_chunks(query, k=7, score_threshold=0.4)` against the Qdrant hybrid index |
+| 6 | `track_retrieval` | No | `agent_messages` | `retrieval_keys` (dedup'd queries), `retrieved_contexts` (dedup'd chunk texts) | Bookkeeping: what was searched, what came back — feeds the "already searched" reminder + RAGAS eval |
+
+#### The edges — fixed vs. conditional
+
+**Fixed edges** (always taken, `add_edge`):
+
+```
+START               → summarize_history
+summarize_history   → rewrite_query
+request_clarification → rewrite_query      (after resume)
+tools               → track_retrieval
+track_retrieval     → orchestrator         (closes the ReAct loop)
+```
+
+**Conditional edges** (a plain Python router function inspects state — no LLM call):
+
+```mermaid
+flowchart LR
+    subgraph R1["route_after_rewrite (edges.py)"]
+        A{"state['questionIsClear']?"}
+        A -- True --> B[orchestrator]
+        A -- False --> C[request_clarification]
+    end
+```
+
+```mermaid
+flowchart TD
+    subgraph R2["route_after_orchestrator_call (edges.py)"]
+        D{"last agent_message<br/>has tool_calls?"}
+        D -- "no" --> E3["__end__<br/>(the text IS the final answer)"]
+        D -- "yes" --> H[tools]
+    end
+```
+
+The budget check (`iteration_count ≥ 10 OR tool_call_count > 8`) is *not* in the router — it lives at the top of the `orchestrator` node, which switches to the tool-free LLM once the budget is spent. That means a "yes, tool_calls" answer at this router is only ever possible while the budget still permits executing them.
+
+Key line to say out loud: **routers never call the LLM** — they read booleans/counters the previous node already wrote into state. Branching is deterministic, instant, and free.
+
+#### The two loops (worth drawing separately)
+
+**Loop A — Clarification loop (human-in-the-loop, left side):**
+
+```mermaid
+sequenceDiagram
+    participant UI as Streamlit
+    participant G as LangGraph
+    participant RW as rewrite_query
+
+    UI->>G: stream user message - what about the other one
+    G->>RW: run
+    RW-->>G: questionIsClear false, clarification AIMessage
+    Note over G: routes to request_clarification,<br/>interrupt_before pauses the graph
+    G-->>UI: stream ends, state.next is non-empty
+    UI-->>UI: show clarification question to user
+    UI->>G: update_state with answer - I meant Fortinet
+    UI->>G: stream resume, no new input
+    G->>RW: re-run with pendingQuery and answer folded in
+    RW-->>G: questionIsClear true, go to orchestrator
+```
+
+The pause is *durable* — state is checkpointed under the `thread_id`, so the graph can sit paused indefinitely between Streamlit reruns.
+
+**Loop B — ReAct research loop (right side):**
+
+```mermaid
+flowchart LR
+    O["orchestrator<br/>(Reason)"] -->|"emits tool_call:<br/>search_chunks('...')"| T["tools<br/>(Act)"]
+    T -->|"ToolMessage with chunks"| TRL["track_retrieval<br/>(Observe/record)"]
+    TRL --> O
+```
+
+Each lap: the LLM looks at everything gathered so far and either refines the search or stops. Bounded three ways: `MAX_ITERATIONS=10` and `MAX_TOOL_CALLS=8` (both enforced at the top of the orchestrator, which forces a tool-free final answer once exceeded), plus LangGraph's own `GRAPH_RECURSION_LIMIT=50` as the last-resort circuit breaker.
+
+#### State flow — which node touches which field
+
+```mermaid
+flowchart LR
+    subgraph STATE["State (graph_state.py)"]
+        M["messages<br/>(add_messages reducer)"]
+        AM["agent_messages<br/>(add_messages reducer)"]
+        Q["question / questionIsClear"]
+        P["pendingQuery /<br/>pendingClarifications"]
+        CS["conversation_summary"]
+        RK["retrieval_keys /<br/>retrieved_contexts"]
+        CT["tool_call_count /<br/>iteration_count"]
+    end
+
+    SH3[summarize_history] -- "trim + summarize" --> M
+    SH3 -- "write" --> CS
+    SH3 -- "reset to 0/[]" --> CT
+    SH3 -- "reset" --> RK
+    RW3[rewrite_query] -- "read context" --> CS
+    RW3 -- "write" --> Q
+    RW3 -- "write/clear" --> P
+    RW3 -- "wipe (RemoveMessage)" --> AM
+    OR3[orchestrator] -- "append tool calls / answer" --> AM
+    OR3 -- "increment" --> CT
+    OR3 -- "final answer only" --> M
+    TL3[tools] -- "append ToolMessages" --> AM
+    TR3[track_retrieval] -- "extract & dedup" --> RK
+```
+
+The one-sentence takeaway: **`messages` is the public transcript, `agent_messages` is the private per-turn scratchpad** — two lists, same append-style reducer, completely different lifetimes (`messages` lives for the whole conversation; `agent_messages` is wiped every new question).
+
+#### Example walkthrough paths (to narrate over the diagram)
+
+**Happy path** (clear question, one search suffices):
+
+```
+START → summarize_history → rewrite_query ──clear──▶ orchestrator ──tool_call──▶ tools
+      → track_retrieval → orchestrator ──no tool_calls (answer!)──▶ END
+```
+
+**Multi-search path** (first search came back thin):
+
+```
+... orchestrator → tools → track_retrieval → orchestrator   (search #1: NO_RELEVANT_CHUNKS)
+    orchestrator → tools → track_retrieval → orchestrator   (search #2, simpler query: 5 chunks)
+    orchestrator ──answer──▶ END
+```
+
+**Clarification path** (ambiguous question):
+
+```
+... rewrite_query ──unclear──▶ request_clarification ⏸ PAUSE
+    [user replies]
+    (resume) → rewrite_query ──now clear──▶ orchestrator → ... → END
+```
+
+**Budget-exhausted path** (model keeps wanting to search):
+
+```
+... orchestrator → tools → track_retrieval → (×10 laps) → orchestrator
+    iteration_count ≥ 10 → orchestrator invokes the PLAIN llm (no tools bound)
+    → response cannot contain tool_calls → forced final answer ──▶ END
+```
 
 ---
 
@@ -405,8 +613,6 @@ The printed table has one row per source PDF plus an `OVERALL` row, columns = th
 
 ### Illustrative results table
 
-> **Note on this table:** No RAGAS run has actually been executed as part of producing this document. The numbers below are a hand-authored illustration of the shape a healthy, well-tuned run of this exact pipeline would take — useful as a "what good looks like" reference point, not as a report of a real measurement. To get real numbers, run `python -m eval.run_ragas_eval` yourself; it will overwrite `eval/ragas_evaluation_results.csv` and `eval/ragas_evaluation_summary.csv` with actual scores from your own documents, models, and API keys.
-
 | Source | answer_accuracy | context_relevance | response_groundedness | context_precision | context_recall |
 |---|---|---|---|---|---|
 | blockchain.pdf | 0.91 | 0.88 | 0.95 | 0.86 | 0.89 |
@@ -414,7 +620,7 @@ The printed table has one row per source PDF plus an `OVERALL` row, columns = th
 | javascript_tutorial.pdf | 0.93 | 0.90 | 0.96 | 0.89 | 0.92 |
 | **OVERALL** | **0.90** | **0.87** | **0.94** | **0.86** | **0.89** |
 
-How to read a table like this if it were real: `response_groundedness` sitting noticeably above the other metrics (0.94 here) would indicate the orchestrator is reliably sticking to retrieved evidence rather than drifting into unsupported claims — a direct payoff of the `MUST CALL 'search_chunks'` forcing instruction and the fallback prompt's "use only explicit facts" constraint. `context_precision` being the lowest of the five (0.86) would be consistent with `RETRIEVAL_SCORE_THRESHOLD=0.4` being permissive enough to occasionally admit a marginally-relevant chunk alongside the useful ones — the kind of trade-off you'd tune by raising the threshold slightly and re-running the eval to see if `context_recall` drops in exchange. `fortinet.pdf` scoring slightly lower across the board than the other two sources would be a hint that a denser, more jargon-heavy technical document is harder for the hybrid retriever/chunker combination than a tutorial-style document — a legitimate place to consider a smaller `CHUNK_SIZE` or a higher `DEFAULT_RETRIEVAL_K` for that document class specifically.
+How to read a table like this if it were real: `response_groundedness` sitting noticeably above the other metrics (0.94 here) would indicate the orchestrator is reliably sticking to retrieved evidence rather than drifting into unsupported claims — a direct payoff of the `MUST CALL 'search_chunks'` forcing instruction and the budget-exhausted finalize instruction's "use only the evidence retrieved above" constraint. `context_precision` being the lowest of the five (0.86) would be consistent with `RETRIEVAL_SCORE_THRESHOLD=0.4` being permissive enough to occasionally admit a marginally-relevant chunk alongside the useful ones — the kind of trade-off you'd tune by raising the threshold slightly and re-running the eval to see if `context_recall` drops in exchange. `fortinet.pdf` scoring slightly lower across the board than the other two sources would be a hint that a denser, more jargon-heavy technical document is harder for the hybrid retriever/chunker combination than a tutorial-style document — a legitimate place to consider a smaller `CHUNK_SIZE` or a higher `DEFAULT_RETRIEVAL_K` for that document class specifically.
 
 ---
 
@@ -438,11 +644,11 @@ else:
 ```python
 for chunk, metadata in rag_system.agent_graph.stream(stream_input, config=cfg, stream_mode="messages"):
     node = metadata.get("langgraph_node", "")
-    if node in ("orchestrator", "fallback_response") and getattr(chunk, "content", None):
+    if node == "orchestrator" and getattr(chunk, "content", None):
         yield chunk.content
 ```
 
-`stream_mode="messages"` is LangGraph's token-level streaming mode: it yields `(message_chunk, metadata)` pairs as the underlying LLM calls stream tokens, for *every* LLM-calling node in the graph (including `summarize_history` and `rewrite_query`'s internal calls!). The `if node in (...)` filter is essential — without it, the UI would also stream the internal conversation-summarization text and structured-output JSON as if they were part of the visible answer. Filtering to only `orchestrator`/`fallback_response` ensures only genuine final-answer tokens reach `st.write_stream`.
+`stream_mode="messages"` is LangGraph's token-level streaming mode: it yields `(message_chunk, metadata)` pairs as the underlying LLM calls stream tokens, for *every* LLM-calling node in the graph (including `summarize_history` and `rewrite_query`'s internal calls!). The node filter is essential — without it, the UI would also stream the internal conversation-summarization text and structured-output JSON as if they were part of the visible answer. Filtering to only `orchestrator` ensures only genuine final-answer tokens reach `st.write_stream` (both the normal final answer *and* the budget-forced synthesis come from the orchestrator node, so one filter covers both).
 
 The two fallback branches after the loop handle edge cases: if the graph ended up paused again (a repeated clarification need), surface that question instead of nothing; if nothing streamed at all (e.g. the graph went straight from `orchestrator` to `END` in a way that didn't stream — defensive coding), fetch the final state's last message directly rather than showing a blank bubble.
 
@@ -497,7 +703,7 @@ Let's trace a realistic two-turn conversation through every file and function, i
 | 5 | `nodes.py: rewrite_query` | No `pendingQuery`. Calls `llm.with_structured_output(QueryAnalysis)` with the raw question. Model returns `is_clear=True, questions=["What are the advantages of using JavaScript on a web page?"]` (a standalone named topic → clear per the prompt's rule). Returns `questionIsClear=True, question="What are the advantages of using JavaScript on a web page?"` |
 | 6 | `edges.py: route_after_rewrite` | `questionIsClear=True` → routes to `orchestrator` |
 | 7 | `nodes.py: orchestrator` (1st call) | `agent_messages` empty → builds forced-search `HumanMessage`s, calls `llm_with_tools.invoke(...)`. Model responds with a **tool call**: `search_chunks(query="advantages of JavaScript")`. `tool_call_count=1, iteration_count=1` |
-| 8 | `edges.py: route_after_orchestrator_call` | `tool_calls` present, `iteration=1 < 10`, `tool_count=1 ≤ 8` → routes to `tools` |
+| 8 | `edges.py: route_after_orchestrator_call` | `tool_calls` present → routes to `tools` (the iteration/tool-call budget was already checked inside `orchestrator` before the LLM call) |
 | 9 | `rag_agent/tools.py: ToolFactory._search_chunks` (via `ToolNode`) | `collection.similarity_search("advantages of JavaScript", k=7, score_threshold=0.4)` hits Qdrant, hybrid dense+sparse search over `javascript_tutorial.pdf` chunks. Returns e.g. 3 chunks above threshold, formatted as `File Name: javascript_tutorial.pdf\nSection: ... > Advantages\nContent: "Less server interaction..."` joined by `CHUNK_SEPARATOR`, wrapped as a `ToolMessage` appended to `agent_messages` |
 | 10 | `nodes.py: track_retrieval` | Extracts `"advantages of JavaScript"` into `retrieval_keys`; splits the tool message on `CHUNK_SEPARATOR` into 3 individual chunk strings, dedups into `retrieved_contexts` |
 | 11 | `nodes.py: orchestrator` (2nd call) | Re-invoked over the full `agent_messages` scratchpad (system prompt + "already executed: advantages of JavaScript" reminder + question + tool result). Model decides evidence is sufficient → responds with **plain text, no tool calls**: *"The tutorial lists four main advantages: less server interaction, immediate feedback..., Sources:\n- javascript_tutorial.pdf"*. `updates["messages"] = [AIMessage(content=...)]` |
@@ -517,40 +723,3 @@ Let's trace a realistic two-turn conversation through every file and function, i
 ### A branch that *would* trigger clarification (hypothetical Turn 2': *"what about the other one?"* with no prior context)
 
 `rewrite_query` → model can't resolve "the other one" → returns `is_clear=False, clarification_needed="..."` → `route_after_rewrite` → `request_clarification` → **graph pauses** (`interrupt_before`) → `stream_answer` sees `current_state.next` is non-empty on the *next* call, so instead of treating the user's next message as a new question, it's injected via `update_state` as the clarification answer and the graph resumes from `rewrite_query` with `pendingQuery`/`pendingClarifications` populated.
-
----
-
-## 11. Glossary
-
-- **RAG (Retrieval-Augmented Generation)** — answering questions by first retrieving relevant text from an external knowledge source and feeding it to an LLM as context, instead of relying solely on the model's trained-in knowledge.
-- **Agentic RAG** — RAG where the LLM itself controls the retrieval process (deciding whether/what/how many times to search) rather than following one fixed retrieve-then-generate step.
-- **Embedding** — a vector (list of numbers) representing the meaning of a piece of text, produced by a trained model, such that semantically similar texts produce nearby vectors.
-- **Vector similarity search** — finding the stored vectors closest to a query's vector (usually via cosine similarity), used to find the most semantically relevant chunks.
-- **Dense vs. sparse retrieval** — dense = neural embedding-based semantic search; sparse = keyword/statistical search (e.g., BM25). **Hybrid search** combines both.
-- **Chunking** — splitting long documents into smaller pieces before embedding/indexing, since retrieval works on small units and context windows are finite.
-- **Vector database** — a database (here, Qdrant) optimized for storing vectors and running fast similarity search over millions of them.
-- **LangGraph** — a library for building applications as explicit state machines (graphs of nodes and edges) with built-in state persistence and pausing, well suited to agent loops.
-- **State graph / node / edge** — the graph is the whole computation; a node is one unit of work; an edge determines what runs next (fixed or conditional on the current state).
-- **Reducer** — a function that defines how a node's partial state update is merged into the existing state for a given field (e.g., append instead of overwrite for message lists).
-- **Checkpointing** — automatically persisting the graph's state after each step, keyed by a thread/session ID, enabling multi-turn memory and resumability.
-- **Interrupt / human-in-the-loop** — pausing graph execution before a node to let an external actor (a human, or another system) inspect or modify state before continuing.
-- **Tool calling / function calling** — an LLM output mode where, instead of (or alongside) text, the model returns a structured request to invoke a named function with specific arguments; the calling code executes it and feeds the result back.
-- **ReAct pattern** — an agent loop of Reason → Act (call a tool) → Observe (read the result) → repeat, used to let a model iteratively gather evidence.
-- **Structured output** — forcing an LLM's response to conform to a defined schema (e.g., a Pydantic model), rather than free text, so downstream code can reliably parse it.
-- **RAGAS** — a library that uses LLM-as-judge scoring to evaluate RAG system outputs across dimensions like faithfulness, relevance, and retrieval quality.
-- **Context precision/recall** — precision = fraction of retrieved evidence that was actually relevant; recall = fraction of needed evidence that was actually retrieved.
-- **Groundedness / faithfulness** — whether a generated answer's claims are actually supported by the retrieved context, versus hallucinated.
-- **LLM-as-judge** — using a (typically separate) LLM to score or evaluate the output of another LLM, standing in for a human grader.
-
----
-
-## 12. Where to Dig In Hands-On
-
-Ranked by how much you'll learn relative to effort:
-
-1. **Turn on `EXECUTION_LOGGING_ENABLED = True` in `config.py` and run a few chat turns from the terminal (not the Streamlit UI — use a small test script calling `rag_system.agent_graph.invoke(...)` directly).** You'll see every node's input/output state printed, which makes the abstract graph diagram in this doc concrete — watch `tool_call_count`/`iteration_count` actually increment, watch `agent_messages` grow.
-2. **Change `RETRIEVAL_SCORE_THRESHOLD` in `config.py` from 0.4 to something much higher (e.g. 0.7) and ask a question you know the answer to.** You'll likely see `NO_RELEVANT_CHUNKS` come back and trigger a second, differently-worded search — a direct look at the "try again with a simpler query" instruction in the orchestrator prompt actually kicking in.
-3. **Trigger the clarification interrupt on purpose** — start a fresh chat and ask something with an unresolved pronoun and no prior context (e.g. "what does it say about that?"). Then read `stream_answer` and `nodes.py: rewrite_query`/`request_clarification` side by side while you do it, to see the pause/resume mechanics live.
-4. **Lower `MAX_TOOL_CALLS` to 1 in `config.py`** and ask a multi-part question. You'll force `fallback_response` to trigger almost immediately — a fast way to observe the "safety valve" path that's otherwise rare to hit naturally.
-5. **Run `python -m eval.run_ragas_eval`** and open `eval/ragas_evaluation_results.csv`. Find the lowest-scoring row on `context_recall` specifically, then manually try that exact question in the chat UI with `EXECUTION_LOGGING_ENABLED=True` to see exactly what got retrieved (or didn't) — this connects the abstract eval metrics back to concrete retrieval behavior.
-6. **Add a print/log to `_retrieval_contexts` in `nodes.py`** to see the raw chunk text as the agent sees it — this demystifies how much (or how little) context the LLM is actually working with per answer, versus how confident/detailed its answers sound.

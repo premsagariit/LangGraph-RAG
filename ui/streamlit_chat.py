@@ -26,7 +26,7 @@ def stream_answer(rag_system, thread_id, user_text):
     streamed_any = False
     for chunk, metadata in rag_system.agent_graph.stream(stream_input, config=cfg, stream_mode="messages"):
         node = metadata.get("langgraph_node", "")
-        if node in ("orchestrator", "fallback_response") and getattr(chunk, "content", None):
+        if node == "orchestrator" and getattr(chunk, "content", None):
             streamed_any = True
             yield chunk.content
 

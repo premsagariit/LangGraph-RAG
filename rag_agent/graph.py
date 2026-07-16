@@ -7,7 +7,6 @@ from langgraph.prebuilt import ToolNode
 from .graph_state import State
 from core.execution_logger import logged_node
 from .nodes import (
-    fallback_response,
     orchestrator,
     request_clarification,
     rewrite_query,
@@ -28,10 +27,9 @@ def create_agent_graph(llm, tools_list):
     builder.add_node("summarize_history", logged_node("summarize_history", partial(summarize_history, llm=llm)))
     builder.add_node("rewrite_query", logged_node("rewrite_query", partial(rewrite_query, llm=llm)))
     builder.add_node("request_clarification", logged_node("request_clarification", request_clarification))
-    builder.add_node("orchestrator", logged_node("orchestrator", partial(orchestrator, llm_with_tools=llm_with_tools)))
+    builder.add_node("orchestrator", logged_node("orchestrator", partial(orchestrator, llm=llm, llm_with_tools=llm_with_tools)))
     builder.add_node("tools", tool_node)
     builder.add_node("track_retrieval", logged_node("track_retrieval", track_retrieval))
-    builder.add_node("fallback_response", logged_node("fallback_response", partial(fallback_response, llm=llm)))
 
     builder.add_edge(START, "summarize_history")
     builder.add_edge("summarize_history", "rewrite_query")
@@ -42,11 +40,10 @@ def create_agent_graph(llm, tools_list):
     builder.add_edge("request_clarification", "rewrite_query")
     builder.add_conditional_edges(
         "orchestrator", route_after_orchestrator_call,
-        {"tools": "tools", "fallback_response": "fallback_response", "__end__": END},
+        {"tools": "tools", "__end__": END},
     )
     builder.add_edge("tools", "track_retrieval")
     builder.add_edge("track_retrieval", "orchestrator")
-    builder.add_edge("fallback_response", END)
 
     agent_graph = builder.compile(checkpointer=checkpointer, interrupt_before=["request_clarification"])
 

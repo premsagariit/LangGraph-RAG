@@ -6,3 +6,4 @@ qdrant_db/
 eval/ragas_evaluation_results.csv
 eval/ragas_evaluation_summary.csv
 .streamlit/
+myenv

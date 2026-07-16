@@ -6,7 +6,6 @@ from .prompts import (
     get_conversation_summary_prompt,
     get_rewrite_query_prompt,
     get_orchestrator_prompt,
-    get_fallback_response_prompt,
 )
 import config
 
@@ -193,7 +192,7 @@ def request_clarification(state: State):
     return {}
 
 
-def orchestrator(state: State, llm_with_tools):
+def orchestrator(state: State, llm, llm_with_tools):
     sys_msg = SystemMessage(content=get_orchestrator_prompt())
     agent_messages = state.get("agent_messages", [])
 
@@ -216,6 +215,26 @@ def orchestrator(state: State, llm_with_tools):
         if not response.tool_calls:
             updates["messages"] = [AIMessage(content=response.content)]
         return updates
+
+    iteration = state.get("iteration_count", 0)
+    tool_count = state.get("tool_call_count", 0)
+    if iteration >= config.MAX_ITERATIONS or tool_count > config.MAX_TOOL_CALLS:
+        # Research budget exhausted: invoke the plain LLM (no tools bound) so
+        # the response cannot request more searches and must be a final answer.
+        finalize = HumanMessage(content=(
+            "The research limit has been reached. Provide the final answer now "
+            "using only the evidence retrieved above. If the evidence is "
+            "incomplete, answer with what is available and mention only the "
+            "missing parts that matter to the user query. Do not describe the "
+            "retrieval process, limits, or internal reasoning."
+        ))
+        response = llm.invoke([sys_msg] + reminder + agent_messages + [finalize])
+        response = _name_internal_message(response, "agent_response")
+        return {
+            "agent_messages": [finalize, response],
+            "iteration_count": iteration + 1,
+            "messages": [AIMessage(content=response.content)],
+        }
 
     response = llm_with_tools.invoke([sys_msg] + reminder + agent_messages)
     response = _name_internal_message(response, "agent_response")
@@ -248,25 +267,3 @@ def track_retrieval(state: State):
     retrieval_keys = list(dict.fromkeys(state.get("retrieval_keys", []) + new_queries))
     retrieved_contexts = list(dict.fromkeys(state.get("retrieved_contexts", []) + _retrieval_contexts(agent_messages)))
     return {"retrieval_keys": retrieval_keys, "retrieved_contexts": retrieved_contexts}
-
-
-def fallback_response(state: State, llm):
-    seen = set()
-    unique_contents = []
-    for m in state.get("agent_messages", []):
-        if isinstance(m, ToolMessage) and m.content not in seen:
-            unique_contents.append(m.content)
-            seen.add(m.content)
-
-    context_text = (
-        "\n\n".join(f"--- DATA SOURCE {i} ---\n{content}" for i, content in enumerate(unique_contents, 1))
-        if unique_contents else "No data was retrieved from the documents."
-    )
-
-    prompt_content = (
-        f"USER QUERY: {state.get('question')}\n\n"
-        f"{context_text}\n\n"
-        f"INSTRUCTION:\nProvide the best possible answer using only the data above."
-    )
-    response = llm.invoke([SystemMessage(content=get_fallback_response_prompt()), HumanMessage(content=prompt_content)])
-    return {"messages": [AIMessage(content=response.content)]}
